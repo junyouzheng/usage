@@ -13,15 +13,19 @@ internal sealed class GrokAuth
     public DateTimeOffset ExpiresAt { get; set; }
     public string Email { get; init; } = "";
     public string UserId { get; init; } = "";
-    public string ClientId { get; init; } = "b1a00492-073a-47ea-816f-4c329264a828";
+    public string ClientId { get; init; } = DefaultClientId;
     public string Issuer { get; init; } = "https://auth.x.ai";
     public string DisplayName { get; init; } = "";
+
+    internal const string DefaultClientId = "b1a00492-073a-47ea-816f-4c329264a828";
 }
 
 internal static class AuthService
 {
     private static readonly HttpClient Http = CreateHttp();
+    private static readonly object Gate = new();
     private static GrokAuth? _memory;
+    private static DateTime _memoryUpdatedUtc;
 
     public static string GrokHome =>
         Environment.GetEnvironmentVariable("GROK_HOME")
@@ -31,22 +35,60 @@ internal static class AuthService
 
     public static async Task<GrokAuth> LoadFreshAsync(CancellationToken ct)
     {
-        var auth = ReadFromDisk() ?? _memory
+        var auth = SelectAuth()
             ?? throw new InvalidOperationException("未找到 Grok 登录信息。请先运行 grok login。");
 
-        if (auth.ExpiresAt - DateTimeOffset.UtcNow > TimeSpan.FromMinutes(5) &&
-            !string.IsNullOrWhiteSpace(auth.AccessToken))
-        {
-            _memory = auth;
+        if (IsUsable(auth, DateTimeOffset.UtcNow))
             return auth;
-        }
 
         if (string.IsNullOrWhiteSpace(auth.RefreshToken))
             throw new InvalidOperationException("登录已过期，且没有刷新令牌。请运行 grok login。");
 
-        auth = await RefreshAsync(auth, ct);
-        _memory = auth;
-        return auth;
+        return await RefreshAsync(auth, ct);
+    }
+
+    // A refresh token kept in memory is newer than auth.json until grok rewrites the file.
+    // The refreshed token is not written back.
+    internal static GrokAuth? ChooseAuth(
+        GrokAuth? disk,
+        DateTime diskWrittenUtc,
+        GrokAuth? memory,
+        DateTime memoryUpdatedUtc,
+        DateTimeOffset now)
+    {
+        var diskFresh = disk is not null && IsUsable(disk, now);
+        var memoryFresh = memory is not null && IsUsable(memory, now);
+        if (memoryFresh && diskFresh)
+            return memory!.ExpiresAt >= disk!.ExpiresAt ? memory : disk;
+        if (memoryFresh) return memory;
+        if (diskFresh) return disk;
+        if (disk is null) return memory;
+        if (memory is null) return disk;
+        if (memoryUpdatedUtc > diskWrittenUtc && !string.IsNullOrWhiteSpace(memory.RefreshToken))
+            return memory;
+        return disk;
+    }
+
+    internal static bool IsUsable(GrokAuth auth, DateTimeOffset now) =>
+        !string.IsNullOrWhiteSpace(auth.AccessToken)
+        && auth.ExpiresAt - now > TimeSpan.FromMinutes(5);
+
+    private static GrokAuth? SelectAuth()
+    {
+        lock (Gate)
+        {
+            var disk = ReadFromDisk();
+            var diskWritten = File.Exists(AuthPath) ? File.GetLastWriteTimeUtc(AuthPath) : DateTime.MinValue;
+            var chosen = ChooseAuth(disk, diskWritten, _memory, _memoryUpdatedUtc, DateTimeOffset.UtcNow);
+            if (chosen is not null && IsUsable(chosen, DateTimeOffset.UtcNow))
+            {
+                var stamp = ReferenceEquals(chosen, _memory) ? _memoryUpdatedUtc : diskWritten;
+                _memory = chosen;
+                _memoryUpdatedUtc = stamp;
+            }
+
+            return chosen;
+        }
     }
 
     public static async Task<GrokAuth> RefreshAsync(GrokAuth auth, CancellationToken ct)
@@ -75,7 +117,6 @@ internal static class AuthService
             ?? throw new InvalidOperationException("刷新登录失败：响应缺少 access_token。");
         if (root.TryGetProperty("refresh_token", out var rt) && rt.GetString() is { Length: > 0 } next)
         {
-            // Keep the new refresh token in memory only. Do not rewrite grok's auth.json.
             auth = new GrokAuth
             {
                 AccessToken = auth.AccessToken,
@@ -95,16 +136,28 @@ internal static class AuthService
             auth.ExpiresAt = DateTimeOffset.UtcNow.AddSeconds(seconds);
         }
 
-        _memory = auth;
+        Remember(auth);
         return auth;
+    }
+
+    private static void Remember(GrokAuth auth)
+    {
+        lock (Gate)
+        {
+            _memory = auth;
+            _memoryUpdatedUtc = DateTime.UtcNow;
+        }
     }
 
     public static GrokAuth? ReadFromDisk()
     {
         if (!File.Exists(AuthPath)) return null;
+        return ParseAuthJson(File.ReadAllText(AuthPath));
+    }
 
-        using var fs = File.OpenRead(AuthPath);
-        using var doc = JsonDocument.Parse(fs);
+    internal static GrokAuth? ParseAuthJson(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
         if (doc.RootElement.ValueKind != JsonValueKind.Object) return null;
 
         JsonElement? chosen = null;
@@ -139,8 +192,8 @@ internal static class AuthService
             Email = entry.TryGetProperty("email", out var em) ? em.GetString() ?? "" : "",
             UserId = entry.TryGetProperty("user_id", out var uid) ? uid.GetString() ?? "" : "",
             ClientId = entry.TryGetProperty("oidc_client_id", out var cid)
-                ? cid.GetString() ?? "b1a00492-073a-47ea-816f-4c329264a828"
-                : "b1a00492-073a-47ea-816f-4c329264a828",
+                ? cid.GetString() ?? GrokAuth.DefaultClientId
+                : GrokAuth.DefaultClientId,
             Issuer = entry.TryGetProperty("oidc_issuer", out var iss)
                 ? iss.GetString() ?? "https://auth.x.ai"
                 : "https://auth.x.ai",

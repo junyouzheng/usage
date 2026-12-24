@@ -37,6 +37,7 @@
           </Grid.ColumnDefinitions>
           <Button Grid.Column="0" Style="{StaticResource GoldButton}" Content="刷新" Click="OnRefreshClick"
                   Padding="10,3" FontSize="12" Margin="0,0,8,0" VerticalAlignment="Center"
+                  IsEnabled="{Binding CanRefresh}"
                   Visibility="{Binding NormalActionsVisibility}"/>
           <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,8,0">
             <TextBlock Text="{Binding ErrorText}" Visibility="{Binding ErrorVisibility}"

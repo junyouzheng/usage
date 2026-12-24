@@ -32,8 +32,10 @@ internal static class BillingClient
 
     private static async Task<UsageSnapshot> FetchWithAuthAsync(GrokAuth auth, CancellationToken ct)
     {
-        using var req = NewRequest(HttpMethod.Get, $"{ProxyBase}/billing?format=credits", auth);
-        using var resp = await Http.SendAsync(req, ct);
+        using var resp = await HttpRetry.SendAsync(
+            Http,
+            () => NewRequest(HttpMethod.Get, $"{ProxyBase}/billing?format=credits", auth),
+            ct);
         var body = await resp.Content.ReadAsStringAsync(ct);
         if (!resp.IsSuccessStatusCode)
         {
@@ -197,7 +199,7 @@ internal static class BillingClient
     private static DateTimeOffset? ParseTime(string? value) =>
         DateTimeOffset.TryParse(value, out var t) ? t : null;
 
-    private static string PeriodLabel(string? type, DateTimeOffset? start, DateTimeOffset? end)
+    internal static string PeriodLabel(string? type, DateTimeOffset? start, DateTimeOffset? end)
     {
         if (type?.Contains("WEEKLY", StringComparison.OrdinalIgnoreCase) == true) return "每周";
         if (type?.Contains("MONTHLY", StringComparison.OrdinalIgnoreCase) == true) return "每月";
@@ -216,5 +218,39 @@ internal static class BillingClient
         var client = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
         client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "usage/1.0");
         return client;
+    }
+}
+
+internal static class HttpRetry
+{
+    private const int Attempts = 3;
+
+    public static async Task<HttpResponseMessage> SendAsync(
+        HttpClient http,
+        Func<HttpRequestMessage> build,
+        CancellationToken ct)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            using var req = build();
+            try
+            {
+                var resp = await http.SendAsync(req, ct);
+                var retryable = resp.StatusCode == System.Net.HttpStatusCode.TooManyRequests
+                    || (int)resp.StatusCode >= 500;
+                if (!retryable || attempt >= Attempts)
+                    return resp;
+
+                resp.Dispose();
+            }
+            catch (HttpRequestException) when (attempt < Attempts)
+            {
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested && attempt < Attempts)
+            {
+            }
+
+            await Task.Delay(TimeSpan.FromSeconds(2 * attempt), ct);
+        }
     }
 }

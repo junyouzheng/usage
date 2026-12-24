@@ -47,11 +47,15 @@ internal static class AppSettings
     public static void Save(MonitorSettings settings)
     {
         Directory.CreateDirectory(Dir);
-        var tmp = PathFile + ".tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(settings, JsonOpts));
-        File.Copy(tmp, PathFile, overwrite: true);
-        File.Delete(tmp);
+        WriteAtomic(PathFile, JsonSerializer.Serialize(settings, JsonOpts));
         ApplyStartup(settings.StartWithWindows);
+    }
+
+    internal static void WriteAtomic(string path, string content)
+    {
+        var tmp = path + ".tmp";
+        File.WriteAllText(tmp, content);
+        File.Move(tmp, path, overwrite: true);
     }
 
     public static void ApplyStartup(bool enabled)
@@ -146,10 +150,7 @@ internal static class SnapshotStore
                 Percent = p.Percent
             }).ToList()
         };
-        var tmp = PathFile + ".tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(dto, JsonOpts));
-        File.Copy(tmp, PathFile, overwrite: true);
-        File.Delete(tmp);
+        AppSettings.WriteAtomic(PathFile, JsonSerializer.Serialize(dto, JsonOpts));
     }
 
     public static UsageSnapshot? Load()

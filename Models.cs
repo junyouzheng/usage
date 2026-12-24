@@ -12,7 +12,12 @@ public sealed class UsageSnapshot
     public string Email { get; init; } = "";
     public string DisplayName { get; init; } = "";
     public string Tier { get; init; } = "";
-    public double UsedPercent { get; init; }
+    private double _usedPercent;
+    public double UsedPercent
+    {
+        get => _usedPercent;
+        init => _usedPercent = ClampPercent(value);
+    }
     public double RemainingPercent => Math.Max(0, 100 - UsedPercent);
     public DateTimeOffset? PeriodStart { get; init; }
     public DateTimeOffset? PeriodEnd { get; init; }
@@ -22,47 +27,51 @@ public sealed class UsageSnapshot
     public IReadOnlyList<ProductShare> Products { get; init; } = [];
     public string? Error { get; init; }
 
-    public TimeSpan? RemainingTime => PeriodEnd is { } end ? end - DateTimeOffset.Now : null;
+    public TimeSpan? RemainingTime => RemainingAt(DateTimeOffset.Now);
 
-    public double ElapsedPercent
+    internal TimeSpan? RemainingAt(DateTimeOffset now) =>
+        PeriodEnd is { } end ? end - now : null;
+
+    public double ElapsedPercent => ElapsedAt(DateTimeOffset.Now);
+
+    internal double ElapsedAt(DateTimeOffset now)
     {
-        get
-        {
-            if (PeriodStart is not { } start || PeriodEnd is not { } end) return 0;
-            var total = (end - start).TotalSeconds;
-            if (total <= 0) return 0;
-            return Math.Clamp((DateTimeOffset.Now - start).TotalSeconds / total * 100, 0, 100);
-        }
+        if (PeriodStart is not { } start || PeriodEnd is not { } end) return 0;
+        var total = (end - start).TotalSeconds;
+        if (total <= 0) return 0;
+        return Math.Clamp((now - start).TotalSeconds / total * 100, 0, 100);
     }
 
-    public string PaceLabel
+    public string PaceLabel => DescribePace(DateTimeOffset.Now);
+
+    internal string DescribePace(DateTimeOffset now)
     {
-        get
-        {
-            if (PeriodStart is null || PeriodEnd is null) return "节奏未知";
-            var delta = UsedPercent - ElapsedPercent;
-            if (UsedPercent >= 99.5) return "额度已用尽";
-            if (delta > 12) return "消耗偏快";
-            if (delta < -12) return "消耗偏慢";
-            return "节奏正常";
-        }
+        if (PeriodStart is null || PeriodEnd is null) return "节奏未知";
+        var ahead = UsedPercent - ElapsedAt(now);
+        if (UsedPercent >= 99.5) return "额度已用尽";
+        var magnitude = Math.Abs(ahead);
+        if (ahead > 12) return $"消耗偏快，比进度超前 {magnitude:0.#}%";
+        if (ahead < -12) return $"消耗偏慢，比进度落后 {magnitude:0.#}%";
+        return "节奏正常";
     }
 
-    public string? RunoutLabel
+    public string? RunoutLabel => DescribeRunout(DateTimeOffset.Now);
+
+    internal string? DescribeRunout(DateTimeOffset now)
     {
-        get
-        {
-            if (PeriodStart is null || UsedPercent < 0.4) return null;
-            var elapsed = DateTimeOffset.Now - PeriodStart.Value;
-            if (elapsed.TotalHours < 1) return null;
-            var rate = UsedPercent / elapsed.TotalHours;
-            if (rate <= 0.01) return null;
-            var hoursLeft = RemainingPercent / rate;
-            var eta = DateTimeOffset.Now.AddHours(hoursLeft);
-            if (PeriodEnd is { } end && eta > end) return "按当前速度，本周期内不会用完";
-            return $"按当前速度，约 {FormatRemaining(TimeSpan.FromHours(hoursLeft))} 后用尽";
-        }
+        if (PeriodStart is null || UsedPercent < 0.4) return null;
+        var elapsed = now - PeriodStart.Value;
+        if (elapsed.TotalHours < 1) return null;
+        var rate = UsedPercent / elapsed.TotalHours;
+        if (rate <= 0.01) return null;
+        var hoursLeft = RemainingPercent / rate;
+        var eta = now.AddHours(hoursLeft);
+        if (PeriodEnd is { } end && eta > end) return "按当前速度，本周期内不会用完";
+        return $"按当前速度，约 {FormatRemaining(TimeSpan.FromHours(hoursLeft))} 后用尽";
     }
+
+    internal static double ClampPercent(double value) =>
+        double.IsFinite(value) ? Math.Clamp(value, 0, 100) : 0;
 
     public Brush StatusBrush =>
         Error is not null || UsedPercent >= 90 ? Palette.Red
@@ -126,7 +135,12 @@ public sealed class ProductShare
 {
     public string Id { get; init; } = "";
     public string Label { get; init; } = "";
-    public double Percent { get; init; }
+    private double _percent;
+    public double Percent
+    {
+        get => _percent;
+        init => _percent = UsageSnapshot.ClampPercent(value);
+    }
 
     [JsonIgnore]
     public Brush Color { get; init; } = Palette.Gold;

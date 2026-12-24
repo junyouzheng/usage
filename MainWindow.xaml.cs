@@ -13,6 +13,8 @@ namespace usage;
 public partial class MainWindow : Window, INotifyPropertyChanged
 {
     private readonly DispatcherTimer _clockTimer = new() { Interval = TimeSpan.FromSeconds(1) };
+    private readonly DispatcherTimer _autoRefreshTimer = new() { Interval = TimeSpan.FromMinutes(15) };
+    private readonly DispatcherTimer _resumeHideTimer = new() { Interval = TimeSpan.FromMilliseconds(500) };
     private readonly MonitorSettings _settings;
     private readonly TrayService _tray;
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -24,6 +26,8 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     private bool _ignoreTrayToggle;
     private bool _confirmingExit;
     private bool _holdAnchor;
+    private bool _suspendHide;
+    private DateTimeOffset _lastPeriodRefreshAttempt = DateTimeOffset.MinValue;
     private string? _refreshError;
 
     public MainWindow()
@@ -54,6 +58,22 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             if (!_holdAnchor && e.HeightChanged)
                 SnapToEdge();
         };
+
+        _autoRefreshTimer.Tick += async (_, _) =>
+        {
+            if (_snap?.FetchedAt is { } fetched &&
+                DateTimeOffset.Now - fetched < _autoRefreshTimer.Interval - TimeSpan.FromSeconds(30))
+                return;
+            await RefreshAsync();
+        };
+        _autoRefreshTimer.Start();
+        _resumeHideTimer.Tick += (_, _) =>
+        {
+            _resumeHideTimer.Stop();
+            _suspendHide = false;
+            _ignoreTrayToggle = false;
+        };
+        Dispatcher.BeginInvoke(new Action(() => _ = RefreshAsync()));
     }
 
     private void HideFromTaskbar()
@@ -124,6 +144,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         string.IsNullOrEmpty(FooterClock) ? Visibility.Collapsed : Visibility.Visible;
     public string ErrorText => _refreshError ?? _snap?.Error ?? "";
     public Visibility ErrorVisibility => string.IsNullOrWhiteSpace(ErrorText) ? Visibility.Collapsed : Visibility.Visible;
+    public bool CanRefresh => !_fetching;
 
     private async Task RefreshAsync()
     {
@@ -191,7 +212,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     }
 
     private void RaiseFooter() =>
-        Raise(nameof(FooterLabel), nameof(FooterClock), nameof(FooterLabelBrush), nameof(FooterClockVisibility));
+        Raise(nameof(FooterLabel), nameof(FooterClock), nameof(FooterLabelBrush), nameof(FooterClockVisibility), nameof(CanRefresh));
 
     private static string FormatFetched(DateTimeOffset at)
     {
@@ -216,6 +237,14 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         if (runout != _runoutShown) { _runoutShown = runout; Raise(nameof(RunoutLine)); }
         if (_snap.Error is null)
             _tray.SetPercent(_snap.UsedPercent, extra: $"{_snap.Tier} · {UsageSnapshot.FormatRemaining(_snap.RemainingTime)}");
+
+        if (_snap.Error is null && _snap.PeriodEnd is { } end && end <= DateTimeOffset.Now &&
+            _snap.FetchedAt < end &&
+            DateTimeOffset.Now - _lastPeriodRefreshAttempt >= TimeSpan.FromMinutes(1))
+        {
+            _lastPeriodRefreshAttempt = DateTimeOffset.Now;
+            _ = RefreshAsync();
+        }
     }
 
     private async void OnRefreshClick(object sender, RoutedEventArgs e) => await RefreshAsync();
@@ -240,6 +269,15 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         _settings.StartWithWindows = !_settings.StartWithWindows;
         AppSettings.Save(_settings);
         Raise(nameof(StartupForeground), nameof(StartupBackground));
+    }
+
+    public void ShowFromAnotherInstance()
+    {
+        _suspendHide = true;
+        _ignoreTrayToggle = true;
+        RestoreWindow();
+        _resumeHideTimer.Stop();
+        _resumeHideTimer.Start();
     }
 
     private void ToggleWindow()
@@ -324,7 +362,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
 
     private void OnDeactivated(object sender, EventArgs e)
     {
-        if (!IsVisible || _exitRequested) return;
+        if (!IsVisible || _exitRequested || _suspendHide) return;
         HideToTray();
         // Tray left-click deactivates the window first, then fires MouseClick.
         // Ignore that same click so the window stays hidden instead of toggling back open.
@@ -351,9 +389,11 @@ public partial class MainWindow : Window, INotifyPropertyChanged
     private void ExitApp()
     {
         _exitRequested = true;
+        _autoRefreshTimer.Stop();
+        _resumeHideTimer.Stop();
+        _clockTimer.Stop();
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
         _cts.Cancel();
-        _clockTimer.Stop();
         _tray.Dispose();
         System.Windows.Application.Current.Shutdown();
     }
