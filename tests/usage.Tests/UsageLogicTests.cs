@@ -141,6 +141,17 @@ public class UsageLogicTests
         Assert.Equal(0, new ProductShare { Percent = double.PositiveInfinity }.Percent);
     }
 
+    [Theory]
+    [InlineData(false, 3, 15)]
+    [InlineData(true, 1, 1)]
+    [InlineData(true, 2, 2)]
+    [InlineData(true, 3, 5)]
+    [InlineData(true, 4, 15)]
+    public void Next_refresh_backs_off_after_failures(bool failed, int streak, int minutes)
+    {
+        Assert.Equal(TimeSpan.FromMinutes(minutes), MainWindow.NextRefreshDelay(failed, streak));
+    }
+
     [Fact]
     public void Tray_icon_can_be_built_for_idle_and_full()
     {

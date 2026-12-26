@@ -13,7 +13,8 @@ namespace usage;
 public partial class MainWindow : Window, INotifyPropertyChanged
 {
     private readonly DispatcherTimer _clockTimer = new() { Interval = TimeSpan.FromSeconds(1) };
-    private readonly DispatcherTimer _autoRefreshTimer = new() { Interval = TimeSpan.FromMinutes(15) };
+    private readonly DispatcherTimer _autoRefreshTimer = new();
+    private int _failStreak;
     private readonly DispatcherTimer _resumeHideTimer = new() { Interval = TimeSpan.FromMilliseconds(500) };
     private readonly MonitorSettings _settings;
     private readonly TrayService _tray;
@@ -59,14 +60,7 @@ public partial class MainWindow : Window, INotifyPropertyChanged
                 SnapToEdge();
         };
 
-        _autoRefreshTimer.Tick += async (_, _) =>
-        {
-            if (_snap?.FetchedAt is { } fetched &&
-                DateTimeOffset.Now - fetched < _autoRefreshTimer.Interval - TimeSpan.FromSeconds(30))
-                return;
-            await RefreshAsync();
-        };
-        _autoRefreshTimer.Start();
+        _autoRefreshTimer.Tick += async (_, _) => await RefreshAsync();
         _resumeHideTimer.Tick += (_, _) =>
         {
             _resumeHideTimer.Stop();
@@ -151,6 +145,8 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         if (!await _gate.WaitAsync(0)) return;
         _fetching = true;
         RaiseFooter();
+        var failed = false;
+        var cancelled = false;
         try
         {
             var snap = await Task.Run(() => BillingClient.FetchAsync(_cts.Token));
@@ -160,10 +156,11 @@ public partial class MainWindow : Window, INotifyPropertyChanged
         }
         catch (OperationCanceledException)
         {
-            // shutting down
+            cancelled = true;
         }
         catch (Exception ex)
         {
+            failed = true;
             _refreshError = ex.Message;
             if (_snap is null || _snap.Error is not null)
             {
@@ -188,6 +185,30 @@ public partial class MainWindow : Window, INotifyPropertyChanged
             _gate.Release();
             RaiseFooter();
         }
+
+        if (!cancelled && !_exitRequested)
+            ArmRefreshTimer(failed);
+    }
+
+    internal static TimeSpan NextRefreshDelay(bool failed, int failStreak)
+    {
+        if (!failed) return TimeSpan.FromMinutes(15);
+        return failStreak switch
+        {
+            <= 1 => TimeSpan.FromMinutes(1),
+            2 => TimeSpan.FromMinutes(2),
+            3 => TimeSpan.FromMinutes(5),
+            _ => TimeSpan.FromMinutes(15)
+        };
+    }
+
+    private void ArmRefreshTimer(bool failed)
+    {
+        if (failed) _failStreak++;
+        else _failStreak = 0;
+        _autoRefreshTimer.Stop();
+        _autoRefreshTimer.Interval = NextRefreshDelay(failed, _failStreak);
+        _autoRefreshTimer.Start();
     }
 
     private void ApplySnapshot(UsageSnapshot snap)
